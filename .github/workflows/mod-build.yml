@@ -1,0 +1,295 @@
+name: Build mod
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.2.1
+
+      - name: Create project files
+        run: |
+          cat > build.gradle <<'EOF_NAMETAGS'
+          plugins {
+          	id 'fabric-loom' version "${loom_version}"
+          }
+
+          base {
+          	archivesName = project.archives_base_name
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          repositories {
+          	// Add repositories to retrieve artifacts from in here.
+          }
+
+          dependencies {
+          	minecraft "com.mojang:minecraft:${project.minecraft_version}"
+          	mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+          	modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+          	options.release = 21
+          }
+
+          java {
+          	withSourcesJar()
+          	sourceCompatibility = JavaVersion.VERSION_21
+          	targetCompatibility = JavaVersion.VERSION_21
+          }
+          EOF_NAMETAGS
+          cat > settings.gradle <<'EOF_NAMETAGS'
+          pluginManagement {
+          	repositories {
+          		maven {
+          			name = 'Fabric'
+          			url = 'https://maven.fabricmc.net/'
+          		}
+          		mavenCentral()
+          		gradlePluginPortal()
+          	}
+          }
+
+          rootProject.name = 'nametags'
+          EOF_NAMETAGS
+          cat > gradle.properties <<'EOF_NAMETAGS'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+
+          # Mod
+          mod_version=1.0.0
+          maven_group=com.example
+          archives_base_name=nametags
+
+          # Fabric (check https://fabricmc.net/develop if any of these ever fails to resolve)
+          minecraft_version=1.21.11
+          yarn_mappings=1.21.11+build.4
+          loader_version=0.18.4
+          loom_version=1.14-SNAPSHOT
+          EOF_NAMETAGS
+          mkdir -p src/main/java/com/example/nametags
+          cat > src/main/java/com/example/nametags/NametagsMod.java <<'EOF_NAMETAGS'
+          package com.example.nametags;
+
+          import net.fabricmc.api.ClientModInitializer;
+
+          public class NametagsMod implements ClientModInitializer {
+              public static final String MOD_ID = "nametags";
+              public static final Config CONFIG = new Config();
+
+              @Override
+              public void onInitializeClient() {
+                  // Hook a keybind or ClickGUI toggle to CONFIG.enabled here later.
+              }
+
+              public static class Config {
+                  public boolean enabled = true;
+                  public boolean showHearts = true;
+                  public boolean showHeldItem = true;
+                  public boolean showArmor = true;
+                  public boolean showShield = true;
+              }
+          }
+          EOF_NAMETAGS
+          mkdir -p src/main/java/com/example/nametags/mixin
+          cat > src/main/java/com/example/nametags/mixin/NametagsMixin.java <<'EOF_NAMETAGS'
+          package com.example.nametags.mixin;
+
+          import com.example.nametags.NametagsMod;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.render.entity.EntityRenderer;
+          import net.minecraft.client.render.entity.state.EntityRenderState;
+          import net.minecraft.entity.Entity;
+          import net.minecraft.entity.EquipmentSlot;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.item.Items;
+          import net.minecraft.text.MutableText;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.Formatting;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          /**
+           * Decorates the vanilla nametag of other players with hearts, held item info,
+           * armor durability and shield durability. Display only: nothing but the drawn
+           * Text is changed.
+           */
+          @Mixin(EntityRenderer.class)
+          public abstract class NametagsMixin<T extends Entity, S extends EntityRenderState> {
+
+              @Inject(method = "updateRenderState", at = @At("TAIL"))
+              private void nametags$decorate(T entity, S state, float tickDelta, CallbackInfo ci) {
+                  NametagsMod.Config cfg = NametagsMod.CONFIG;
+                  if (!cfg.enabled) return;
+                  if (!(entity instanceof PlayerEntity player)) return;
+                  if (state.displayName == null) return;
+
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  if (mc.player == null) return;
+
+                  MutableText out = Text.empty().append(state.displayName);
+
+                  if (cfg.showHearts) {
+                      out.append(Text.literal(" ")).append(hearts(player));
+                  }
+
+                  if (cfg.showHeldItem) {
+                      ItemStack held = player.getMainHandStack();
+                      if (!held.isEmpty()) {
+                          out.append(sep()).append(Text.literal(held.getName().getString()).formatted(Formatting.WHITE));
+                          if (held.isDamageable()) {
+                              out.append(durability(held));
+                          } else if (held.getCount() > 1) {
+                              out.append(Text.literal(" x" + held.getCount()).formatted(Formatting.AQUA));
+                          }
+                      }
+                  }
+
+                  if (cfg.showArmor) {
+                      MutableText armor = Text.empty();
+                      boolean any = false;
+                      any |= armorPiece(armor, "H", player.getEquippedStack(EquipmentSlot.HEAD));
+                      any |= armorPiece(armor, "C", player.getEquippedStack(EquipmentSlot.CHEST));
+                      any |= armorPiece(armor, "L", player.getEquippedStack(EquipmentSlot.LEGS));
+                      any |= armorPiece(armor, "B", player.getEquippedStack(EquipmentSlot.FEET));
+                      if (any) out.append(sep()).append(armor);
+                  }
+
+                  if (cfg.showShield) {
+                      ItemStack shield = player.getMainHandStack().isOf(Items.SHIELD) ? player.getMainHandStack()
+                                       : player.getOffHandStack().isOf(Items.SHIELD) ? player.getOffHandStack()
+                                       : ItemStack.EMPTY;
+                      if (!shield.isEmpty()) {
+                          out.append(sep()).append(Text.literal("Shield").formatted(Formatting.GRAY)).append(durability(shield));
+                      }
+                  }
+
+                  state.displayName = out;
+              }
+
+              /** Red hearts for health, dark red half heart, gray for missing, gold for absorption. */
+              private static MutableText hearts(PlayerEntity p) {
+                  float hp = p.getHealth();
+                  float max = p.getMaxHealth();
+                  float abs = p.getAbsorptionAmount();
+
+                  int fullHearts = (int) (hp / 2f);
+                  boolean half = (hp - fullHearts * 2f) >= 1f;
+                  int totalSlots = (int) Math.ceil(max / 2f);
+                  int absHearts = (int) Math.ceil(abs / 2f);
+
+                  MutableText t = Text.empty();
+                  StringBuilder full = new StringBuilder();
+                  for (int i = 0; i < fullHearts; i++) full.append('\u2665');
+                  if (full.length() > 0) t.append(Text.literal(full.toString()).formatted(Formatting.RED));
+
+                  int used = fullHearts;
+                  if (half) {
+                      t.append(Text.literal("\u2665").formatted(Formatting.DARK_RED));
+                      used++;
+                  }
+
+                  StringBuilder empty = new StringBuilder();
+                  for (int i = used; i < totalSlots; i++) empty.append('\u2665');
+                  if (empty.length() > 0) t.append(Text.literal(empty.toString()).formatted(Formatting.DARK_GRAY));
+
+                  if (absHearts > 0) {
+                      StringBuilder a = new StringBuilder();
+                      for (int i = 0; i < absHearts; i++) a.append('\u2665');
+                      t.append(Text.literal(a.toString()).formatted(Formatting.GOLD));
+                  }
+                  return t;
+              }
+
+              private static boolean armorPiece(MutableText out, String label, ItemStack stack) {
+                  if (stack.isEmpty()) return false;
+                  if (out.getSiblings().size() > 0) out.append(Text.literal(" "));
+                  int pct = percent(stack);
+                  out.append(Text.literal(label + (pct >= 0 ? pct : "")).formatted(durColor(pct)));
+                  return true;
+              }
+
+              private static MutableText durability(ItemStack stack) {
+                  int pct = percent(stack);
+                  return Text.literal(" " + pct + "%").formatted(durColor(pct));
+              }
+
+              /** Remaining durability in percent, or -1 if the stack has no durability. */
+              private static int percent(ItemStack stack) {
+                  if (!stack.isDamageable()) return -1;
+                  int max = stack.getMaxDamage();
+                  if (max <= 0) return -1;
+                  return Math.round(100f * (max - stack.getDamage()) / max);
+              }
+
+              private static Formatting durColor(int pct) {
+                  if (pct < 0) return Formatting.WHITE;
+                  return pct > 60 ? Formatting.GREEN : pct > 30 ? Formatting.YELLOW : Formatting.RED;
+              }
+
+              private static Text sep() {
+                  return Text.literal(" | ").formatted(Formatting.DARK_GRAY);
+              }
+          }
+          EOF_NAMETAGS
+          mkdir -p src/main/resources
+          cat > src/main/resources/fabric.mod.json <<'EOF_NAMETAGS'
+          {
+            "schemaVersion": 1,
+            "id": "nametags",
+            "version": "1.0.0",
+            "name": "Nametags",
+            "description": "Shows hearts, held item, armor and shield durability on player nametags.",
+            "environment": "client",
+            "entrypoints": {
+              "client": ["com.example.nametags.NametagsMod"]
+            },
+            "mixins": ["nametags.mixins.json"],
+            "depends": {
+              "fabricloader": "*",
+              "minecraft": "1.21.11",
+              "java": ">=21"
+            }
+          }
+          EOF_NAMETAGS
+          mkdir -p src/main/resources
+          cat > src/main/resources/nametags.mixins.json <<'EOF_NAMETAGS'
+          {
+            "required": true,
+            "package": "com.example.nametags.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": [
+              "NametagsMixin"
+            ],
+            "injectors": {
+              "defaultRequire": 1
+            }
+          }
+          EOF_NAMETAGS
+
+      - name: Build
+        run: gradle build --no-daemon
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: nametags-jar
+          path: |
+            build/libs/*.jar
+            !build/libs/*-sources.jar
